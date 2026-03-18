@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.env
+*.log
+data/*.csv
+models/*.pkl
+models/*.keras
+models/*.json
+results/*.csv
+.DS_Store
