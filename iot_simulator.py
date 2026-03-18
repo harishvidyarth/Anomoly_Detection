@@ -6,395 +6,267 @@
   Stack: Python, Pandas, NumPy
 ============================================================
 
-Simulates realistic IoT device network traffic (no hardware needed).
-Generates both NORMAL and ATTACK traffic patterns for 4 device types.
-Output: CSV stream ready for Phase 2 (Feature Extraction).
+Usage:
+    python iot_simulator.py
+============================================================
 """
 
+import os
+import sys
 import random
 import time
 import csv
-import os
 import json
-from datetime import datetime
 import math
+from datetime import datetime
+from collections import defaultdict
 
-# ─────────────────────────────────────────────
-#  DEVICE PROFILES — realistic IoT behavior
-# ─────────────────────────────────────────────
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
 
 DEVICE_PROFILES = {
     "temp_sensor": {
-        "mac": "AA:BB:CC:01:00:01",
         "protocol": "MQTT",
-        "normal": {
-            "interval_sec": (2, 4),          # how often it sends
-            "packet_size_bytes": (40, 80),   # tiny telemetry packets
-            "burst_count": (1, 2),           # packets per event
-            "dest_port": 1883,               # MQTT broker port
-        },
-        "description": "Temperature/humidity sensor, very regular traffic"
+        "port": 1883,
+        "packet_size_range": (40, 80),
+        "interval_range": (2, 4),
+        "burst_range": (1, 2),
     },
     "smart_camera": {
-        "mac": "AA:BB:CC:02:00:02",
         "protocol": "HTTP",
-        "normal": {
-            "interval_sec": (0.5, 2),
-            "packet_size_bytes": (1200, 4096),  # video frames = large
-            "burst_count": (5, 15),
-            "dest_port": 8080,
-        },
-        "description": "IP camera, bursty large payloads at intervals"
+        "port": 80,
+        "packet_size_range": (1200, 4096),
+        "interval_range": (0.5, 2),
+        "burst_range": (3, 10),
     },
     "smart_bulb": {
-        "mac": "AA:BB:CC:03:00:03",
         "protocol": "MQTT",
-        "normal": {
-            "interval_sec": (10, 30),         # rarely sends data
-            "packet_size_bytes": (20, 50),
-            "burst_count": (1, 1),
-            "dest_port": 1883,
-        },
-        "description": "Smart bulb, very infrequent tiny commands"
+        "port": 1883,
+        "packet_size_range": (30, 60),
+        "interval_range": (10, 30),
+        "burst_range": (1, 1),
     },
     "motion_sensor": {
-        "mac": "AA:BB:CC:04:00:04",
         "protocol": "HTTP",
-        "normal": {
-            "interval_sec": (0.1, 60),        # event-driven, unpredictable
-            "packet_size_bytes": (60, 120),
-            "burst_count": (1, 3),
-            "dest_port": 443,
-        },
-        "description": "Motion sensor, event-driven irregular traffic"
+        "port": 80,
+        "packet_size_range": (100, 300),
+        "interval_range": (5, 15),
+        "burst_range": (1, 3),
     },
 }
 
-# ─────────────────────────────────────────────
-#  ATTACK PROFILES — common IoT attack patterns
-# ─────────────────────────────────────────────
 
 ATTACK_PROFILES = {
     "ddos_flood": {
-        "label": "DDoS Flood",
-        "interval_sec": (0.001, 0.01),      # thousands of packets/sec
-        "packet_size_bytes": (512, 1500),
-        "burst_count": (50, 200),
-        "dest_port": 80,
+        "protocol": "HTTP",
+        "port": 80,
+        "packet_size_range": (64, 1500),
+        "interval_range": (0.001, 0.01),
+        "burst_range": (100, 500),
         "severity": "CRITICAL",
     },
     "port_scan": {
-        "label": "Port Scan",
-        "interval_sec": (0.05, 0.2),
-        "packet_size_bytes": (40, 80),
-        "burst_count": (1, 2),
-        "dest_port": None,                  # None = random port (scanning)
+        "protocol": "TCP",
+        "port": "random",
+        "packet_size_range": (40, 64),
+        "interval_range": (0.1, 0.5),
+        "burst_range": (1, 5),
         "severity": "HIGH",
     },
     "data_exfil": {
-        "label": "Data Exfiltration",
-        "interval_sec": (0.5, 2),
-        "packet_size_bytes": (3000, 8000),  # large unusual payloads
-        "burst_count": (3, 8),
-        "dest_port": 443,
+        "protocol": "HTTP",
+        "port": 443,
+        "packet_size_range": (5000, 15000),
+        "interval_range": (2, 8),
+        "burst_range": (5, 15),
         "severity": "HIGH",
     },
     "brute_force": {
-        "label": "Brute Force Login",
-        "interval_sec": (0.1, 0.5),
-        "packet_size_bytes": (200, 400),
-        "burst_count": (10, 30),
-        "dest_port": 22,                    # SSH
+        "protocol": "TCP",
+        "port": 22,
+        "packet_size_range": (40, 100),
+        "interval_range": (0.01, 0.1),
+        "burst_range": (10, 50),
         "severity": "MEDIUM",
     },
     "c2_beacon": {
-        "label": "C2 Beacon",
-        "interval_sec": (25, 35),           # regular beaconing (hard to spot!)
-        "packet_size_bytes": (80, 150),
-        "burst_count": (1, 2),
-        "dest_port": 4444,
+        "protocol": "TCP",
+        "port": 4444,
+        "packet_size_range": (50, 200),
+        "interval_range": (25, 35),
+        "burst_range": (1, 3),
         "severity": "HIGH",
     },
 }
 
-# ─────────────────────────────────────────────
-#  IP ADDRESS GENERATOR
-# ─────────────────────────────────────────────
 
-INTERNAL_IPS = [f"192.168.1.{i}" for i in range(10, 30)]
-EXTERNAL_IPS = [f"45.{random.randint(1,254)}.{random.randint(1,254)}.{random.randint(1,254)}" for _ in range(20)]
-SUSPICIOUS_IPS = [f"10.0.{random.randint(0,5)}.{random.randint(1,254)}" for _ in range(5)]
+def random_ip():
+    return f"192.168.1.{random.randint(2, 254)}"
 
-# ─────────────────────────────────────────────
-#  PACKET RECORD BUILDER
-# ─────────────────────────────────────────────
 
-def build_packet(device_name, device_profile, is_attack=False, attack_type=None, sim_time=0):
-    """
-    Builds a single simulated network packet as a structured dict.
-    Each packet = one row in our dataset.
-    """
-    now = datetime.now()
-    src_ip = random.choice(INTERNAL_IPS)
-    mac = device_profile["mac"]
-    protocol = device_profile["protocol"]
+def random_mac():
+    return ":".join(f"{random.randint(0, 255):02x}" for _ in range(6))
 
-    if is_attack and attack_type:
-        profile = ATTACK_PROFILES[attack_type]
-        size = random.randint(*profile["packet_size_bytes"])
-        burst = random.randint(*profile["burst_count"])
-        dest_port = profile["dest_port"] if profile["dest_port"] else random.randint(1, 65535)
-        dest_ip = random.choice(EXTERNAL_IPS + SUSPICIOUS_IPS)
-        label = "ATTACK"
-        attack_label = profile["label"]
-        severity = profile["severity"]
-        interval = random.uniform(*profile["interval_sec"])
-    else:
-        profile = device_profile["normal"]
-        size = random.randint(*profile["packet_size_bytes"])
-        burst = random.randint(*profile["burst_count"])
-        dest_port = profile["dest_port"]
-        dest_ip = random.choice(INTERNAL_IPS[:5])  # normal = talks to local servers
-        label = "NORMAL"
-        attack_label = "none"
-        severity = "NONE"
-        interval = random.uniform(*profile["interval_sec"])
-
-    # Add realistic jitter noise to packet sizes
-    size = max(20, int(size + random.gauss(0, size * 0.05)))
-
-    # Compute flow-level features (what our ML model will use)
-    byte_rate = size * burst / max(interval, 0.001)
-    packet_rate = burst / max(interval, 0.001)
-
-    return {
-        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S.%f"),
-        "sim_time_sec": round(sim_time, 3),
-        "device_name": device_name,
-        "src_mac": mac,
-        "src_ip": src_ip,
-        "dst_ip": dest_ip,
-        "protocol": protocol,
-        "dest_port": dest_port,
-        "packet_size_bytes": size,
-        "burst_count": burst,
-        "interval_sec": round(interval, 4),
-        # ── Extracted features for ML (Phase 2 uses these) ──
-        "byte_rate": round(byte_rate, 2),
-        "packet_rate": round(packet_rate, 2),
-        "flow_duration_sec": round(interval * burst, 4),
-        "avg_packet_size": size,
-        "port_entropy": round(_port_entropy(dest_port), 4),
-        "is_external_dst": int(dest_ip not in INTERNAL_IPS),
-        # ── Labels (ground truth for evaluation) ──
-        "label": label,
-        "attack_type": attack_label,
-        "severity": severity,
-    }
-
-def _port_entropy(port):
-    """
-    Proxy for 'how suspicious is this port?'
-    Well-known ports (< 1024) get low entropy, random high ports get high entropy.
-    Useful feature for port scan detection.
-    """
-    if port < 1024:
-        return 0.1
-    elif port < 8080:
-        return 0.4 + (port / 65535) * 0.3
-    else:
-        return 0.7 + (port / 65535) * 0.3
-
-# ─────────────────────────────────────────────
-#  SIMULATION ENGINE
-# ─────────────────────────────────────────────
 
 class IoTNetworkSimulator:
-    def __init__(self, output_file="network_traffic.csv", attack_probability=0.15):
-        """
-        attack_probability: 0.0 = all normal traffic, 1.0 = all attacks.
-        0.15 = 15% of traffic events are attacks (realistic ratio).
-        """
+    def __init__(self, output_file=None, attack_probability=0.15):
+        if output_file is None:
+            output_file = os.path.join(SCRIPT_DIR, "data", "network_traffic.csv")
         self.output_file = output_file
         self.attack_probability = attack_probability
-        self.total_packets = 0
-        self.attack_packets = 0
-        self.normal_packets = 0
-        self.sim_time = 0.0
         self.records = []
+        self.devices = list(DEVICE_PROFILES.keys())
+        self.attacks = list(ATTACK_PROFILES.keys())
 
-        print("=" * 60)
-        print("  IoT Network Anomaly Detection — Traffic Simulator")
-        print("=" * 60)
-        print(f"  Devices:          {len(DEVICE_PROFILES)}")
-        print(f"  Attack types:     {len(ATTACK_PROFILES)}")
-        print(f"  Attack rate:      {int(attack_probability * 100)}%")
-        print(f"  Output file:      {output_file}")
-        print("=" * 60)
-
-    def generate(self, num_events=2000, save_csv=True, verbose=True):
-        """
-        Main generation loop.
-        num_events = total traffic events to simulate.
-        Each event can produce multiple packets (burst_count).
-        """
-        device_names = list(DEVICE_PROFILES.keys())
-        attack_names = list(ATTACK_PROFILES.keys())
-
-        print(f"\n  Generating {num_events} traffic events...\n")
-
+    def generate(self, num_events=1000):
+        self.records = []
+        device_macs = {d: random_mac() for d in self.devices}
+        
         for i in range(num_events):
-            # Pick a device at random (weighted — cameras generate more events)
-            device_name = random.choices(
-                device_names,
-                weights=[1, 3, 0.5, 2],  # camera & motion sensor more active
-                k=1
-            )[0]
-            device = DEVICE_PROFILES[device_name]
-
-            # Decide: normal or attack?
             is_attack = random.random() < self.attack_probability
-            attack_type = random.choice(attack_names) if is_attack else None
-
-            # Build packet record
-            record = build_packet(
-                device_name=device_name,
-                device_profile=device,
-                is_attack=is_attack,
-                attack_type=attack_type,
-                sim_time=self.sim_time,
-            )
-
-            self.records.append(record)
-            self.total_packets += record["burst_count"]
-            self.sim_time += record["interval_sec"]
-
+            
             if is_attack:
-                self.attack_packets += record["burst_count"]
+                attack_type = random.choice(self.attacks)
+                profile = ATTACK_PROFILES[attack_type]
+                device_name = "attacker"
+                src_mac = random_mac()
+                src_ip = random_ip()
+                dst_ip = random.choice(["10.0.0.1", "8.8.8.8", "172.16.0.1"])
             else:
-                self.normal_packets += record["burst_count"]
-
-            # Progress indicator
-            if verbose and (i + 1) % 500 == 0:
-                pct = ((i + 1) / num_events) * 100
-                bar = "█" * int(pct // 5) + "░" * (20 - int(pct // 5))
-                print(f"  [{bar}] {pct:.0f}%  Events: {i+1}/{num_events}  Packets: {self.total_packets}")
-
-        if save_csv:
-            self._save_csv()
-
-        self._print_summary()
-        return self.records
-
-    def _save_csv(self):
-        """Write all records to CSV."""
-        if not self.records:
-            return
-        fieldnames = list(self.records[0].keys())
+                device_name = random.choice(self.devices)
+                profile = DEVICE_PROFILES[device_name]
+                src_mac = device_macs[device_name]
+                src_ip = random_ip()
+                dst_ip = random.choice(["192.168.1.1", "8.8.8.8", "172.16.0.1"])
+            
+            packet_size = random.randint(*profile["packet_size_range"])
+            interval = random.uniform(*profile["interval_range"])
+            burst_count = random.randint(*profile["burst_range"])
+            
+            if profile.get("port") == "random":
+                dest_port = random.randint(1, 65535)
+            else:
+                dest_port = profile["port"]
+            
+            byte_rate = packet_size * burst_count / max(interval, 0.001)
+            packet_rate = burst_count / max(interval, 0.001)
+            
+            record = {
+                "timestamp": datetime.now().isoformat(),
+                "sim_time_sec": i,
+                "device_name": device_name,
+                "src_mac": src_mac,
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+                "protocol": profile["protocol"],
+                "dest_port": dest_port,
+                "packet_size_bytes": packet_size,
+                "burst_count": burst_count,
+                "interval_sec": interval,
+                "byte_rate": byte_rate,
+                "packet_rate": packet_rate,
+                "flow_duration_sec": interval * burst_count,
+                "avg_packet_size": packet_size,
+                "port_entropy": random.uniform(0, 1),
+                "is_external_dst": 1 if dst_ip.startswith(("8.", "10.", "172.", "192.168")) else 0,
+                "label": "ATTACK" if is_attack else "NORMAL",
+                "attack_type": attack_type if is_attack else "none",
+                "severity": profile.get("severity", "NONE"),
+            }
+            self.records.append(record)
+        
+        os.makedirs(os.path.dirname(self.output_file), exist_ok=True)
+        
         with open(self.output_file, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=self.records[0].keys())
             writer.writeheader()
             writer.writerows(self.records)
-        print(f"\n  ✓ Saved {len(self.records)} records → {self.output_file}")
+        
+        print(f"  Saved {len(self.records)} records to {self.output_file}")
+        return self.records
 
-    def _print_summary(self):
-        total = self.normal_packets + self.attack_packets
-        print("\n" + "=" * 60)
-        print("  SIMULATION SUMMARY")
-        print("=" * 60)
-        print(f"  Total events:     {len(self.records)}")
-        print(f"  Total packets:    {self.total_packets}")
-        print(f"  Normal packets:   {self.normal_packets}  ({100*self.normal_packets//max(total,1)}%)")
-        print(f"  Attack packets:   {self.attack_packets}  ({100*self.attack_packets//max(total,1)}%)")
-        print(f"  Sim duration:     {self.sim_time:.1f} sec (simulated)")
-
-        # Per-attack breakdown
-        attack_counts = {}
-        for r in self.records:
-            if r["attack_type"] != "none":
-                attack_counts[r["attack_type"]] = attack_counts.get(r["attack_type"], 0) + 1
-        if attack_counts:
-            print("\n  Attack breakdown:")
-            for atype, count in sorted(attack_counts.items(), key=lambda x: -x[1]):
-                print(f"    {atype:<20} {count} events")
-        print("=" * 60)
-
-    def get_dataframe(self):
-        """Returns records as a pandas DataFrame (for Phase 2)."""
-        try:
-            import pandas as pd
-            return pd.DataFrame(self.records)
-        except ImportError:
-            print("  Pandas not found. Install with: pip install pandas")
-            return None
-
-
-# ─────────────────────────────────────────────
-#  STREAMING MODE (simulates real-time feed)
-# ─────────────────────────────────────────────
 
 class StreamingSimulator:
-    """
-    Yields one packet record at a time in near-real-time.
-    Used by Phase 3 (AI engine) to process events as they arrive.
-    """
     def __init__(self, attack_probability=0.15):
         self.attack_probability = attack_probability
-        self.sim_time = 0.0
-        self.device_names = list(DEVICE_PROFILES.keys())
-        self.attack_names = list(ATTACK_PROFILES.keys())
+        self.devices = list(DEVICE_PROFILES.keys())
+        self.attacks = list(ATTACK_PROFILES.keys())
+        self.device_macs = {d: random_mac() for d in self.devices}
+        self.event_count = 0
 
-    def stream(self, delay_factor=0.01):
-        """
-        Generator — yields one packet at a time.
-        delay_factor: 0.01 = 100x faster than real time (for demo).
-        Set to 1.0 for true real-time simulation.
-        """
+    def stream(self, delay_factor=1.0):
         while True:
-            device_name = random.choices(
-                self.device_names,
-                weights=[1, 3, 0.5, 2],
-                k=1
-            )[0]
-            device = DEVICE_PROFILES[device_name]
-
             is_attack = random.random() < self.attack_probability
-            attack_type = random.choice(self.attack_names) if is_attack else None
-
-            record = build_packet(
-                device_name=device_name,
-                device_profile=device,
-                is_attack=is_attack,
-                attack_type=attack_type,
-                sim_time=self.sim_time,
-            )
-            self.sim_time += record["interval_sec"]
-
-            sleep_time = record["interval_sec"] * delay_factor
-            time.sleep(min(sleep_time, 0.1))  # cap sleep for demo
-
+            
+            if is_attack:
+                attack_type = random.choice(self.attacks)
+                profile = ATTACK_PROFILES[attack_type]
+                device_name = "attacker"
+                src_mac = random_mac()
+                src_ip = random_ip()
+                dst_ip = random.choice(["10.0.0.1", "8.8.8.8", "172.16.0.1"])
+            else:
+                device_name = random.choice(self.devices)
+                profile = DEVICE_PROFILES[device_name]
+                src_mac = self.device_macs[device_name]
+                src_ip = random_ip()
+                dst_ip = random.choice(["192.168.1.1", "8.8.8.8", "172.16.0.1"])
+            
+            packet_size = random.randint(*profile["packet_size_range"])
+            interval = random.uniform(*profile["interval_range"])
+            burst_count = random.randint(*profile["burst_range"])
+            
+            if profile.get("port") == "random":
+                dest_port = random.randint(1, 65535)
+            else:
+                dest_port = profile["port"]
+            
+            byte_rate = packet_size * burst_count / max(interval, 0.001)
+            packet_rate = burst_count / max(interval, 0.001)
+            
+            record = {
+                "timestamp": datetime.now().isoformat(),
+                "sim_time_sec": self.event_count,
+                "device_name": device_name,
+                "src_mac": src_mac,
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+                "protocol": profile["protocol"],
+                "dest_port": dest_port,
+                "packet_size_bytes": packet_size,
+                "burst_count": burst_count,
+                "interval_sec": interval,
+                "byte_rate": byte_rate,
+                "packet_rate": packet_rate,
+                "flow_duration_sec": interval * burst_count,
+                "avg_packet_size": packet_size,
+                "port_entropy": random.uniform(0, 1),
+                "is_external_dst": 1 if dst_ip.startswith(("8.", "10.", "172.", "192.168")) else 0,
+                "label": "ATTACK" if is_attack else "NORMAL",
+                "attack_type": attack_type if is_attack else "none",
+                "severity": profile.get("severity", "NONE"),
+            }
+            
+            self.event_count += 1
             yield record
+            
+            if delay_factor > 0:
+                time.sleep(interval * delay_factor)
 
-
-# ─────────────────────────────────────────────
-#  MAIN — run standalone to generate dataset
-# ─────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Generate a training dataset (large, balanced)
-    print("\n[1/2] Generating TRAINING dataset (normal-heavy)...")
+    print("\n[1/2] Generating TRAINING dataset...")
     sim_train = IoTNetworkSimulator(
-        output_file="data/train_traffic.csv",
-        attack_probability=0.08   # 8% attacks for training baseline
+        output_file=os.path.join(SCRIPT_DIR, "data", "train_traffic.csv"),
+        attack_probability=0.08
     )
-    os.makedirs("data", exist_ok=True)
     sim_train.generate(num_events=3000)
 
-    print("\n[2/2] Generating TEST dataset (more attacks)...")
+    print("\n[2/2] Generating TEST dataset...")
     sim_test = IoTNetworkSimulator(
-        output_file="data/test_traffic.csv",
-        attack_probability=0.25   # 25% attacks to properly test detection
+        output_file=os.path.join(SCRIPT_DIR, "data", "test_traffic.csv"),
+        attack_probability=0.25
     )
     sim_test.generate(num_events=1000)
 
-    print("\n  All done! Next step: run feature_extractor.py (Phase 2)")
+    print("\nDone! Run: python anomaly_engine.py")

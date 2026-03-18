@@ -1,0 +1,10 @@
+# IoT Network Anomaly Detection System
+# Requirements for Python 3.8+
+
+pandas
+numpy
+scikit-learn
+tensorflow
+streamlit
+plotly
+joblib
